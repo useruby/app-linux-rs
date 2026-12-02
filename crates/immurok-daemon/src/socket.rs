@@ -719,6 +719,7 @@ async fn handle_auth(
         return Response::Error("BUSY".into());
     }
 
+    let active_ble_auth = service != LOCK_AUTH_SERVICE;
     let auth_fut = coord.ble_auth_request();
     let pending_fut = pending_rx;
 
@@ -728,7 +729,7 @@ async fn handle_auth(
     let mut disconnect_buf = [0u8; 1];
     let result = tokio::select! {
         // Path A: BLE AUTH_REQUEST completed (device-side fingerprint)
-        ble_result = auth_fut => {
+        ble_result = auth_fut, if active_ble_auth => {
             match ble_result {
                 Ok(true) => {
                     info!("AUTH approved via BLE: {}", user);
@@ -746,7 +747,11 @@ async fn handle_auth(
         }
         // Path B: on_fp_match() approved via 0x21 notification
         pending_result = pending_fut => {
-            if pending_result.unwrap_or(false) {
+            if pending_result.unwrap_or(false)
+                && (active_ble_auth
+                    || (coord.is_connected.load(Ordering::Relaxed)
+                        && coord.is_device_verified.load(Ordering::Relaxed)))
+            {
                 info!("AUTH approved via FP match (0x21): {}", user);
                 AuthResult::Approved
             } else {
@@ -770,13 +775,17 @@ async fn handle_auth(
             match r {
                 Ok(0) | Err(_) => {
                     info!("AUTH cancelled: PAM socket closed");
-                    coord.auth_dialog_cancel.notify_one();
+                    if active_ble_auth {
+                        coord.auth_dialog_cancel.notify_one();
+                    }
                     AuthResult::Denied
                 }
                 Ok(_) => {
                     // Unexpected data — treat as cancel
                     info!("AUTH cancelled: unexpected data on PAM socket");
-                    coord.auth_dialog_cancel.notify_one();
+                    if active_ble_auth {
+                        coord.auth_dialog_cancel.notify_one();
+                    }
                     AuthResult::Denied
                 }
             }
@@ -2128,6 +2137,67 @@ async fn handle_key_import_inner(
 #[cfg(test)]
 mod request_line_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn passive_lock_disconnect_clears_pending_request_without_cancelling_other_gate() {
+        let (ble_tx, _ble_rx) = tokio::sync::mpsc::channel(4);
+        let temp = tempfile::tempdir().unwrap();
+        let coord = Coordinator::new(ble_tx, temp.path().to_path_buf());
+        coord.is_connected.store(true, Ordering::Relaxed);
+        coord.is_device_verified.store(true, Ordering::Relaxed);
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            handle_auth(&task_coord, "alex", LOCK_AUTH_SERVICE, &mut server).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+        let response = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(matches!(response, Response::Deny(_)));
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        assert!(coord.try_set_pending_pam(sender).await);
+        assert!(tokio::time::timeout(Duration::from_millis(50), coord.auth_dialog_cancel.notified()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn passive_lock_auth_rejects_match_after_device_disconnect() {
+        let (ble_tx, _ble_rx) = tokio::sync::mpsc::channel(4);
+        let temp = tempfile::tempdir().unwrap();
+        let coord = Coordinator::new(ble_tx, temp.path().to_path_buf());
+        coord.is_connected.store(true, Ordering::Relaxed);
+        coord.is_device_verified.store(true, Ordering::Relaxed);
+        let (_client, mut server) = UnixStream::pair().unwrap();
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            handle_auth(&task_coord, "alex", LOCK_AUTH_SERVICE, &mut server).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        coord.is_connected.store(false, Ordering::Relaxed);
+        coord.is_device_verified.store(false, Ordering::Relaxed);
+        coord.on_fp_match(0).await;
+        let response = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(matches!(response, Response::Deny(_)));
+    }
+
+    #[tokio::test]
+    async fn lock_auth_waits_for_passive_match_without_ble_auth_request() {
+        let (ble_tx, mut ble_rx) = tokio::sync::mpsc::channel(4);
+        let temp = tempfile::tempdir().unwrap();
+        let coord = Coordinator::new(ble_tx, temp.path().to_path_buf());
+        coord.is_connected.store(true, Ordering::Relaxed);
+        coord.is_device_verified.store(true, Ordering::Relaxed);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            handle_auth(&task_coord, "alex", LOCK_AUTH_SERVICE, &mut server).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(ble_rx.try_recv().is_err(), "lock must not send a BLE auth request");
+        coord.on_fp_match(0).await;
+        let response = tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(matches!(response, Response::Ok(ref s) if s == "AUTHENTICATED"));
+        let _ = client.shutdown().await;
+    }
 
     #[test]
     fn owner_lock_auth_policy_is_scoped_to_active_owner_and_exact_service() {
